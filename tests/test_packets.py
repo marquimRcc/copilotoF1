@@ -92,6 +92,9 @@ class TestPacketParsers(unittest.TestCase):
         self.assertEqual(telemetry.gear, 8)
         self.assertEqual(telemetry.drs, 1)
         self.assertEqual(telemetry.engine_temperature, 105)
+        self.assertEqual(telemetry.tyres_inner_temperature, [100, 100, 95, 95])
+        self.assertEqual(telemetry.tyres_pressure, [23.5, 23.5, 24.0, 24.0])
+        self.assertEqual(telemetry.surface_type, [0, 0, 0, 0])
 
     def test_parse_lap_data(self):
         header_bytes = self._create_mock_header(PACKET_ID_LAP_DATA, player_idx=0)
@@ -130,6 +133,9 @@ class TestPacketParsers(unittest.TestCase):
         self.assertEqual(lap.current_lap_num, 3)
         self.assertAlmostEqual(lap.lap_distance, 1520.5)
         self.assertFalse(lap.current_lap_invalid)
+        self.assertEqual(lap.sector1_time_ms, 90000)
+        self.assertEqual(lap.sector2_time_ms, 92000)
+        self.assertEqual(lap.corner_cutting_warnings, 0)
 
     def test_parse_session_data(self):
         header_bytes = self._create_mock_header(PACKET_ID_SESSION, player_idx=0)

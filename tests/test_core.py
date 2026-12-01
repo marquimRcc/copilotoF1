@@ -8,9 +8,11 @@ import unittest
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src")))
 
+from core.analyzer import LapAnalyzer, TelemetryPoint
 from core.settings import AppSettings, SettingsManager
-from core.state import AutoCornerLearner, CornerStateMachine, TelemetryState
-from tracks.circuits import CircuitInfo, CornerZone, get_circuit_by_track_id
+from core.state import AutoCornerLearner, CornerStateMachine, TelemetryState, find_best_recorded_lap
+from core.udp_listener import F1UdpListener
+from tracks.circuits import CIRCUITS, CircuitInfo, CornerZone, get_circuit_by_track_id
 
 
 class TestCoreComponents(unittest.TestCase):
@@ -144,6 +146,116 @@ class TestCoreComponents(unittest.TestCase):
         self.assertEqual(st, "reta")
         self.assertEqual(corner.number, "1-2")
         self.assertTrue(d_brake > 100.0, "Deve calcular distância positiva até a C1 após cruzar a linha.")
+
+    def test_all_circuits_no_overlap_invariants(self):
+        self.assertGreaterEqual(len(CIRCUITS), 24)
+        for tid, circuit in CIRCUITS.items():
+            for i, corner in enumerate(circuit.corners):
+                self.assertLess(corner.start_distance, corner.apex_distance, f"ID {tid} C{corner.number}")
+                self.assertLess(corner.apex_distance, corner.end_distance, f"ID {tid} C{corner.number}")
+                self.assertLessEqual(corner.end_distance, circuit.length, f"ID {tid} C{corner.number}")
+                if i + 1 < len(circuit.corners):
+                    nxt = circuit.corners[i + 1]
+                    self.assertLessEqual(
+                        corner.end_distance,
+                        nxt.start_distance,
+                        f"Sobreposição em ID {tid} ({circuit.name}): C{corner.number} vs C{nxt.number}",
+                    )
+
+    def test_find_best_recorded_lap_ignores_invalid_and_clears_on_track_switch(self):
+        # Cria CSV inválido mais rápido (68s) e CSV válido (71.5s) para Red Bull Ring (ID 17)
+        inv_csv = os.path.join(self.temp_dir, "volta_01_red_bull_ring_invalida_20261115.csv")
+        val_csv = os.path.join(self.temp_dir, "volta_02_red_bull_ring_valida_20261115.csv")
+        header = "session_time,lap_number,lap_distance,speed,throttle,brake,steer,gear,engine_rpm,drs,lap_time_ms,is_valid\n"
+        with open(inv_csv, "w", encoding="utf-8") as f:
+            f.write(header + "10.0,1,4200.0,300,1.0,0.0,0.0,8,11500,0,68000,0\n")
+        with open(val_csv, "w", encoding="utf-8") as f:
+            f.write(header + "80.0,2,4200.0,300,1.0,0.0,0.0,8,11500,0,71500,1\n")
+
+        best_ms, best_path = find_best_recorded_lap(17, data_dir=self.temp_dir)
+        self.assertEqual(best_ms, 71500)
+        self.assertEqual(best_path, val_csv)
+
+        # Troca manual para circuito sem PB deve limpar best_session_lap_ms anterior
+        state = TelemetryState()
+        state.best_session_lap_ms = 71500
+        state.set_manual_track(9999)
+        self.assertIsNone(state.best_session_lap_ms)
+
+    def test_live_delta_calculation(self):
+        state = TelemetryState()
+        ref = [
+            TelemetryPoint(1.0, 1, 0.0, 290, 1.0, 0.0, 0.0, 8, 11000, 0, 0, 1),
+            TelemetryPoint(2.0, 1, 100.0, 300, 1.0, 0.0, 0.0, 8, 11200, 0, 1000, 1),
+            TelemetryPoint(3.0, 1, 200.0, 310, 1.0, 0.0, 0.0, 8, 11400, 0, 2000, 1),
+        ]
+        state.set_reference_lap(track_id=11, best_time_ms=80000, ref_points=ref)
+        state.update_lap_data(lap_dist=150.0, total_dist=150.0, lap_num=2, lap_time_ms=1350, last_time_ms=80000, is_valid=True)
+        snap = state.get_snapshot()
+        self.assertEqual(snap["live_delta_ms"], -150)
+
+    def test_pb_guided_braking_point(self):
+        # Monza C1-2 (start=420, apex=620). PB freou aos 500m (120m antes do ápice).
+        state = TelemetryState()
+        ref = [
+            TelemetryPoint(1.0, 1, 470.0, 325, 1.0, 0.0, 0.0, 8, 11500, 0, 5000, 1),
+            TelemetryPoint(1.1, 1, 500.0, 325, 0.0, 0.95, 0.0, 8, 11500, 0, 5300, 1),
+            TelemetryPoint(2.0, 1, 620.0, 78, 0.0, 0.1, 0.5, 2, 7500, 0, 7500, 1),
+        ]
+        state.set_reference_lap(track_id=11, best_time_ms=81000, ref_points=ref)
+        self.assertIn("1-2", state._ref_brake_distances)
+        self.assertAlmostEqual(state._ref_brake_distances["1-2"], 500.0)
+        self.assertEqual(state._ref_apex_speeds["1-2"], 78)
+
+        # A 495m (5m antes do ponto real de freada do PB a 290 km/h), já entra em 'freia' guiado pelo PB
+        state.update_telemetry(speed=290, throttle=1.0, brake=0.0, steer=0.0, gear=8, rpm=11200, drs=0)
+        state.update_lap_data(lap_dist=495.0, total_dist=495.0, lap_num=2, lap_time_ms=5200, last_time_ms=81000, is_valid=True)
+        self.assertEqual(state.current_state, "freia")
+
+    def test_flashback_prunes_recorder_samples_and_invalid_report(self):
+        import struct
+
+        state = TelemetryState()
+        listener = F1UdpListener(port=0, state=state, recorder=None, record_csv=True)
+        lap_hdr = struct.pack("<HBBBBBQfIIBB", 2024, 24, 1, 0, 1, 2, 1, 10.0, 1, 1, 0, 255)
+        tel_hdr = struct.pack("<HBBBBBQfIIBB", 2024, 24, 1, 0, 1, 6, 1, 10.0, 1, 1, 0, 255)
+
+        def make_lap(dist: float, t_ms: int) -> bytes:
+            entry = struct.pack(
+                "<IIHBHBHBHBfff15BHHBfB",
+                0, t_ms, 0, 0, 0, 0, 0, 0, 0, 0, dist, dist, 0.0,
+                1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 2, 0, 0, 0, 0, 300.0, 1,
+            )
+            return lap_hdr + (entry * 22) + b"\xff\xff"
+
+        def make_tel(speed: int) -> bytes:
+            entry = struct.pack(
+                "<HfffBbHBBH4H4B4BH4f4B",
+                speed, 1.0, 0.0, 0.0, 0, 8, 11500, 0, 80, 0,
+                400, 400, 400, 400, 90, 90, 90, 90, 95, 95, 95, 95,
+                100, 23.0, 23.0, 23.0, 23.0, 0, 0, 0, 0,
+            )
+            return tel_hdr + (entry * 22) + b"\x00\x00\x00"
+
+        for d, t in ((100.0, 1000), (200.0, 2000), (300.0, 3000)):
+            listener.process_packet(make_lap(d, t))
+            listener.process_packet(make_tel(300))
+
+        self.assertEqual(len(listener.lap_samples), 3)
+        # Flashback para 150m: deve podar amostras >= 150m (mantém apenas 100m)
+        listener.process_packet(make_lap(150.0, 1500))
+        self.assertEqual([s["lap_distance"] for s in listener.lap_samples], [100.0])
+
+        # Cruzamento da linha de chegada (5750m -> 2m no mesmo lap_num) NÃO deve podar amostras
+        listener.process_packet(make_lap(5750.0, 79000))
+        listener.process_packet(make_tel(320))
+        self.assertEqual(len(listener.lap_samples), 2)
+        listener.process_packet(make_lap(2.0, 79100))
+        self.assertEqual(len(listener.lap_samples), 2)
+
+        analyzer = LapAnalyzer(track_id=11)
+        report = analyzer.compare_laps([], is_valid=False)
+        self.assertIn("VOLTA INVÁLIDA", report)
 
 
 if __name__ == "__main__":

@@ -1,28 +1,30 @@
 # 🏛️ Arquitetura Técnica do Copiloto F1
 
-Documento de especificação técnica da arquitetura, fluxo de dados e protocolo UDP do Copiloto F1.
+Documento de especificação técnica da arquitetura, fluxo de dados e módulos do Copiloto F1.
 
 ---
 
 ## 1. Visão Geral do Sistema
 
-O Copiloto F1 é desenhado em camadas independentes para garantir baixa latência e consumo mínimo de CPU durante o jogo:
+O Copiloto F1 é estruturado em módulos desacoplados para garantir baixa latência na escuta UDP e renderização fluida da interface sem bloquear o jogo:
 
 ```
-[ Jogo F1 (Steam) ] ──(UDP 20777)──> [ Camada de Ingestão UDP (Header & Parsers) ]
+[ Jogo F1 (Steam) ] ──(UDP 20777)──> [ src/packets/ (Decodificadores) ]
                                                     │
-                           ┌────────────────────────┴────────────────────────┐
-                           ▼                                                 ▼
-             [ Gravador de Voltas CSV ]                             [ HUD em Tempo Real ]
-                           │                                              (Fase 3)
-                           ▼
-                  [ Arquivos .csv ]
-                           │
-                           ▼
-             [ Motor de Análise Prática ]
-                           │
-                           ▼
-             [ Diagnóstico em Linguagem Humana ]
+                                                    ▼
+                                      [ src/core/udp_listener.py ]
+                                        │                      │
+                                        ▼                      ▼
+                         [ src/core/state.py ]    [ src/core/csv_recorder.py ]
+                         (TelemetryState +             (Queue assíncrona ->
+                          CornerStateMachine +          data/*.csv + .txt)
+                          Live Delta)                          │
+                                │                              ▼
+                                ▼                 [ src/core/analyzer.py ]
+                         [ src/hud/overlay.py ]    (Diagnóstico pós-volta)
+                         (Tkinter + Win32 + Systray)
+
+[ launcher/ ] (Módulo independente de inicialização Steam + SendInput F1 25)
 ```
 
 ---
@@ -30,38 +32,38 @@ O Copiloto F1 é desenhado em camadas independentes para garantir baixa latênci
 ## 2. Camadas do Sistema
 
 ### 2.1 Camada de Protocolo UDP (`src/packets/`)
-* **`header.py`**:
-  * Interpreta o cabeçalho padrão de 29 bytes (`<HBBBBBQfIIBB`).
-  * Suporta também cabeçalhos legados de 24 bytes para retrocompatibilidade.
-  * Identifica o `packet_id`, `session_uid`, `player_car_index` e timestamp da sessão.
-* **`car_telemetry.py`**:
-  * Interpreta o pacote `PacketCarTelemetryData` (ID 6).
-  * Extrai velocidade (km/h), aceleração (0.0 a 1.0), freio (0.0 a 1.0), esterço (-1.0 a 1.0), marcha (-1 a 8), RPM e DRS.
-* **`lap_data.py`**:
-  * Interpreta o pacote `PacketLapData` (ID 2).
-  * Extrai a distância precisa do carro na volta (`m_lapDistance`), tempo atual e tempo da última volta em milissegundos, número da volta e indicador de volta válida/inválida.
-* **`session.py`**:
-  * Interpreta o pacote `PacketSessionData` (ID 1).
-  * Detecta o circuito atual (`track_id`), tipo de sessão (Treino, Classificação, Corrida, Tomada de Tempo) e comprimento total da pista em metros.
+* **`header.py`**: Interpreta cabeçalhos de 29 bytes (`F1 23–25`) e 24 bytes (`F1 20–22`), fornecendo `resolve_header_size()` determinístico.
+* **`car_telemetry.py`**: Decodifica `PacketCarTelemetryData` (ID 6): velocidade, acelerador, freio, esterço, marcha, RPM, DRS e temperaturas.
+* **`lap_data.py`**: Decodifica `PacketLapData` (ID 2) com cálculo adaptativo de stride (20/22/24 carros): `lap_distance`, tempos de volta, setor, validade e `driver_status`.
+* **`session.py`**: Decodifica `PacketSessionData` (ID 1): `track_id`, `track_name`, `session_type` e extensão da pista.
 
-### 2.2 Camada de Gravação (`src/recorder.py`)
-* Sincroniza as amostras de telemetria com a posição na pista (`lap_distance`) da volta corrente.
-* Monitora as transições de volta. Ao cruzar a linha de chegada, compila os dados e exporta para `data/volta_<num>_<circuito>_<status>_<timestamp>.csv`.
+### 2.2 Camada Core (`src/core/`)
+* **`state.py`**:
+  * `TelemetryState`: estado thread-safe com lock único, pré-cálculo de **Live Delta** (`bisect_left`) contra a melhor volta válida carregada em CSV e monitoramento de conexão UDP (`last_packet_time`).
+  * `CornerStateMachine`: máquina de estados cinemática com aritmética modular, histerese de frenagem e resolução de curvas próximas sem mascaramento.
+  * `AutoCornerLearner`: identifica zonas de frenagem automaticamente em pistas não mapeadas e persiste em `config/auto_circuits.json`.
+* **`udp_listener.py`**: escuta UDP em thread dedicada, despacha telemetria para `TelemetryState`, poda amostras em *flashbacks* e enfileira voltas completas para gravação.
+* **`csv_recorder.py`**: consome voltas via `queue.Queue` em thread de I/O, carrega a melhor volta válida da pista na inicialização e gera CSV + relatório `.txt` comparativo.
+* **`analyzer.py`**: extrai frenagem, ápice, marcha, *coasting* e retomada de acelerador por zona de curva (com suporte modular).
+* **`settings.py`**: carrega/salva `config/settings.json` (com fallback em `config/settings.example.json`).
 
-### 2.3 Camada de Análise (`src/analyzer.py`)
-* Carrega pontos de telemetria indexados pela distância percorrida na pista.
-* Divide a volta em zonas de curvas pré-cadastradas (`src/tracks/circuits.py`).
-* Calcula as 4 métricas críticas de pilotagem:
-  1. **Ponto de Frenagem:** Distância exata onde o pedal de freio ultrapassa o limiar de acionamento (> 20%).
-  2. **Velocidade de Ápice:** Valor mínimo de velocidade dentro da zona de contorno.
-  3. **Coasting:** Duração em que o piloto permanece sem freio e sem acelerador.
-  4. **Retomada de Acelerador:** Distância e progressão até atingir aceleração plena (> 95%).
+### 2.3 Camada de Interface (`src/hud/`)
+* **`overlay.py`**: janela Tkinter `450x230` com 3 layouts, 6 temas, dirty-checking a ~60 FPS, Live Delta, aviso de volta inválida e alerta sonoro opcional.
+* **`win32_window.py`**: integração `ctypes` Win32 para High-DPI, `WS_EX_NOACTIVATE`, `WS_EX_TOOLWINDOW`, `HWND_TOPMOST` e *Click-Through* (`WS_EX_TRANSPARENT`).
+* **`systray.py`**: ícone de bandeja (`pystray`) sincronizado bidirecionalmente com o HUD.
+
+### 2.4 Base de Circuitos e Ferramentas (`src/tracks/`, `tools/`)
+* **`circuits.py` + `config/circuits_f125.json`**: 24 circuitos do F1 25 com invariante garantido (`start_distance < apex_distance < end_distance` e `prev.end_distance <= next.start_distance`).
+* **`tools/sync_circuits_fastf1.py`**: extrator via FastF1 e sanitizador local (`--sanitize-local`) que agrupa complexos e elimina sobreposições.
+
+### 2.5 Launcher F1 25 (`launcher/`)
+* **`steam.py`**: descoberta via Registro/VDF e inicialização segura via protocolo `steam://run/3059520`.
+* **`navigator.py`**: automação `SendInput` com scancodes DirectInput, checagem de bloqueio UIPI, verificação de foco, kill-switch (`ESC`) e validação opcional via UDP (`verify_udp_session`).
+* **`cli.py`**: interface CLI unificada (`py -3 -m launcher`).
 
 ---
 
-## 3. Especificação do Formato de Arquivo de Dados (CSV)
-
-Os arquivos gerados em `data/` seguem o formato padronizado:
+## 3. Especificação do Formato CSV (`data/`)
 
 | Coluna | Tipo | Descrição |
 |---|---|---|
