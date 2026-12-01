@@ -3,7 +3,7 @@
 import struct
 from dataclasses import dataclass
 from typing import Optional
-from .header import PacketHeader, HEADER_SIZE_29, HEADER_SIZE_24
+from .header import PacketHeader, resolve_header_size
 
 LAP_DATA_ENTRY_FORMAT = "<IIHBHBHBHBfff15BHHBfB"
 LAP_DATA_ENTRY_SIZE = struct.calcsize(LAP_DATA_ENTRY_FORMAT)  # 57 bytes
@@ -21,6 +21,12 @@ class LapData:
     sector: int
     current_lap_invalid: bool
     driver_status: int
+    sector1_time_ms: int = 0
+    sector2_time_ms: int = 0
+    pit_status: int = 0
+    penalties: int = 0
+    total_warnings: int = 0
+    corner_cutting_warnings: int = 0
 
 
 def calculate_entry_stride(data_len: int, header_size: int) -> int:
@@ -49,7 +55,7 @@ def parse_lap_data(data: bytes, header: PacketHeader) -> Optional[LapData]:
     if player_idx < 0 or player_idx >= MAX_CARS:
         return None
 
-    header_size = HEADER_SIZE_29 if len(data) >= (HEADER_SIZE_29 + 20 * LAP_DATA_ENTRY_SIZE) else HEADER_SIZE_24
+    header_size = resolve_header_size(len(data), header, 20 * LAP_DATA_ENTRY_SIZE)
     entry_stride = calculate_entry_stride(len(data), header_size)
     offset = header_size + (player_idx * entry_stride)
 
@@ -67,4 +73,10 @@ def parse_lap_data(data: bytes, header: PacketHeader) -> Optional[LapData]:
         sector=fields[17],
         current_lap_invalid=bool(fields[18]),
         driver_status=fields[25],
+        sector1_time_ms=(fields[3] * 60000) + fields[2],
+        sector2_time_ms=(fields[5] * 60000) + fields[4],
+        pit_status=fields[15],
+        penalties=fields[19],
+        total_warnings=fields[20],
+        corner_cutting_warnings=fields[21],
     )

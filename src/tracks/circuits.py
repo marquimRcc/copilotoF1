@@ -6,6 +6,11 @@ from dataclasses import dataclass, field
 from typing import Dict, List, Optional
 
 
+PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+DEFAULT_CIRCUITS_JSON = os.path.join(PROJECT_ROOT, "config", "circuits_f125.json")
+AUTO_CIRCUITS_JSON = os.path.join(PROJECT_ROOT, "config", "auto_circuits.json")
+
+
 @dataclass
 class CornerZone:
     number: str
@@ -14,6 +19,7 @@ class CornerZone:
     apex_distance: float
     end_distance: float
     gear_reference: Optional[int] = None
+    apex_speed_reference: Optional[int] = None
 
 
 @dataclass
@@ -30,48 +36,60 @@ class CircuitInfo:
 CIRCUITS: Dict[int, CircuitInfo] = {}
 
 
-def load_circuits_from_json(json_path: str = "config/circuits_f125.json") -> Dict[int, CircuitInfo]:
-    """Carrega circuitos a partir do arquivo JSON oficial ou relativo ao projeto."""
+def _parse_circuits_payload(data: dict) -> Dict[int, CircuitInfo]:
+    parsed: Dict[int, CircuitInfo] = {}
+    circuits_raw = data.get("circuits", {})
+    for str_id, cdata in circuits_raw.items():
+        tid = int(str_id)
+        corners = [
+            CornerZone(
+                number=c["number"],
+                name=c["name"],
+                start_distance=float(c["start_distance"]),
+                apex_distance=float(c["apex_distance"]),
+                end_distance=float(c["end_distance"]),
+                gear_reference=c.get("gear_reference"),
+                apex_speed_reference=c.get("apex_speed_reference"),
+            )
+            for c in cdata.get("corners", [])
+        ]
+        parsed[tid] = CircuitInfo(
+            track_id=tid,
+            name=cdata.get("name", f"Circuito {tid}"),
+            length=int(cdata.get("length", 5000)),
+            corners=corners,
+            country=cdata.get("country", ""),
+            is_auto_learned=bool(cdata.get("is_auto_learned", False)),
+        )
+    return parsed
+
+
+def load_circuits_from_json(json_path: str = DEFAULT_CIRCUITS_JSON) -> Dict[int, CircuitInfo]:
+    """Carrega circuitos a partir do arquivo JSON oficial e sobrepõe pistas auto-aprendidas."""
     global CIRCUITS
     circuits_dict: Dict[int, CircuitInfo] = {}
 
     candidates = [
         json_path,
-        os.path.join(os.path.dirname(__file__), "..", "..", json_path),
+        os.path.join(PROJECT_ROOT, json_path),
         os.path.join(os.getcwd(), json_path),
     ]
 
-    target_path = None
     for p in candidates:
         if os.path.exists(p):
-            target_path = p
-            break
+            try:
+                with open(p, "r", encoding="utf-8-sig") as f:
+                    circuits_dict.update(_parse_circuits_payload(json.load(f)))
+                break
+            except Exception:
+                pass
 
-    if target_path:
+    if os.path.exists(AUTO_CIRCUITS_JSON):
         try:
-            with open(target_path, "r", encoding="utf-8-sig") as f:
-                data = json.load(f)
-                circuits_raw = data.get("circuits", {})
-                for str_id, cdata in circuits_raw.items():
-                    tid = int(str_id)
-                    corners = [
-                        CornerZone(
-                            number=c["number"],
-                            name=c["name"],
-                            start_distance=float(c["start_distance"]),
-                            apex_distance=float(c["apex_distance"]),
-                            end_distance=float(c["end_distance"]),
-                            gear_reference=c.get("gear_reference"),
-                        )
-                        for c in cdata.get("corners", [])
-                    ]
-                    circuits_dict[tid] = CircuitInfo(
-                        track_id=tid,
-                        name=cdata.get("name", f"Circuito {tid}"),
-                        length=int(cdata.get("length", 5000)),
-                        corners=corners,
-                        country=cdata.get("country", ""),
-                    )
+            with open(AUTO_CIRCUITS_JSON, "r", encoding="utf-8-sig") as f:
+                for tid, cinfo in _parse_circuits_payload(json.load(f)).items():
+                    if tid not in circuits_dict or not circuits_dict[tid].corners:
+                        circuits_dict[tid] = cinfo
         except Exception:
             pass
 
@@ -107,7 +125,37 @@ def get_circuit_by_track_id(track_id: int) -> Optional[CircuitInfo]:
     return CIRCUITS.get(track_id)
 
 
-def register_auto_learned_circuit(circuit: CircuitInfo):
-    """Registra em memória um circuito calibrado automaticamente."""
+def register_auto_learned_circuit(circuit: CircuitInfo, persist_path: Optional[str] = None):
+    """Registra em memória (e opcionalmente persiste em JSON) um circuito calibrado automaticamente."""
     global CIRCUITS
     CIRCUITS[circuit.track_id] = circuit
+    if persist_path:
+        try:
+            payload = {"circuits": {}}
+            if os.path.exists(persist_path):
+                with open(persist_path, "r", encoding="utf-8-sig") as f:
+                    payload = json.load(f)
+            payload.setdefault("circuits", {})[str(circuit.track_id)] = {
+                "track_id": circuit.track_id,
+                "name": circuit.name,
+                "country": circuit.country,
+                "length": circuit.length,
+                "is_auto_learned": True,
+                "corners": [
+                    {
+                        "number": c.number,
+                        "name": c.name,
+                        "start_distance": c.start_distance,
+                        "apex_distance": c.apex_distance,
+                        "end_distance": c.end_distance,
+                        "gear_reference": c.gear_reference,
+                        "apex_speed_reference": c.apex_speed_reference,
+                    }
+                    for c in circuit.corners
+                ],
+            }
+            os.makedirs(os.path.dirname(os.path.abspath(persist_path)), exist_ok=True)
+            with open(persist_path, "w", encoding="utf-8") as f:
+                json.dump(payload, f, ensure_ascii=False, indent=2)
+        except Exception:
+            pass

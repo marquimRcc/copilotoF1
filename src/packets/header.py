@@ -61,6 +61,15 @@ class PacketHeader:
     secondary_player_car_index: int # Segundo jogador (splitscreen)
 
 
+def resolve_header_size(data_len: int, header: PacketHeader, min_modern_body: int = 0) -> int:
+    """Determina deterministicamente o tamanho do cabeçalho (29 ou 24 bytes)."""
+    if header.packet_format >= 2023 and data_len >= HEADER_SIZE_29:
+        return HEADER_SIZE_29
+    if min_modern_body > 0 and data_len >= HEADER_SIZE_29 + min_modern_body:
+        return HEADER_SIZE_29
+    return HEADER_SIZE_24
+
+
 def parse_header(data: bytes) -> Optional[PacketHeader]:
     """Decodifica os bytes do cabeçalho UDP."""
     if len(data) >= HEADER_SIZE_29:

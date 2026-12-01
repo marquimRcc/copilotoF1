@@ -3,7 +3,7 @@
 import struct
 from dataclasses import dataclass
 from typing import Optional
-from .header import PacketHeader, HEADER_SIZE_29
+from .header import PacketHeader, resolve_header_size
 
 # Formato dos primeiros campos do PacketSessionData após o Header (29 bytes):
 # B: weather (uint8)
@@ -40,10 +40,6 @@ TRACK_NAMES = {
     19: "Cidade do México",
     20: "Baku (Azerbaijão)",
     21: "Portimão (Portugal)",
-    22: "Jeddah (Arábia Saudita)",
-    23: "Miami (EUA)",
-    24: "Las Vegas (EUA)",
-    25: "Losail (Catar)",
     26: "Zandvoort (Holanda)",
     27: "Imola (Itália)",
     29: "Jeddah (Arábia Saudita)",
@@ -86,7 +82,7 @@ class SessionData:
 
 def parse_session_data(data: bytes, header: PacketHeader) -> Optional[SessionData]:
     """Extrai informações da sessão e do circuito atual (F1 25)."""
-    header_size = HEADER_SIZE_29 if len(data) >= (HEADER_SIZE_29 + SESSION_DATA_SIZE) else 24
+    header_size = resolve_header_size(len(data), header, SESSION_DATA_SIZE)
     if len(data) < header_size + SESSION_DATA_SIZE:
         return None
 
