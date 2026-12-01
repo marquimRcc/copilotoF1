@@ -4,12 +4,14 @@ import argparse
 import os
 import sys
 import time
-from typing import Dict, List, Optional
 
-from core.csv_recorder import CSV_COLUMNS, AsyncLapRecorder
+_SRC_DIR = os.path.abspath(os.path.dirname(__file__))
+if _SRC_DIR not in sys.path:
+    sys.path.insert(0, _SRC_DIR)
+
+from core.csv_recorder import AsyncLapRecorder
 from core.state import TelemetryState
 from core.udp_listener import F1UdpListener
-from packets.session import SessionData
 
 
 class F1TelemetryRecorder:

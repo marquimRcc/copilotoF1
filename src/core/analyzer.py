@@ -73,11 +73,28 @@ class LapAnalyzer:
         self.track_id = track_id
         self.circuit = circuit or get_circuit_by_track_id(track_id)
 
+    def _in_modular_window(self, dist: float, start: float, end: float, track_len: float) -> bool:
+        norm = dist % track_len
+        window_len = (end - start) % track_len
+        progress = (norm - (start % track_len)) % track_len
+        return progress <= window_len
+
+    def _modular_progress(self, dist: float, origin: float, track_len: float) -> float:
+        return ((dist % track_len) - (origin % track_len)) % track_len
+
     def analyze_corner(self, points: List[TelemetryPoint], corner: CornerZone) -> Optional[CornerAnalysis]:
         """Analisa a passagem por uma curva específica isolando entrada, ápice e saída."""
-        zone_points = [p for p in points if corner.start_distance <= p.lap_distance <= corner.end_distance]
+        track_len = float(self.circuit.length) if (self.circuit and self.circuit.length) else 6000.0
+        zone_points = [
+            p
+            for p in points
+            if p.lap_distance >= 0.0
+            and self._in_modular_window(p.lap_distance, corner.start_distance, corner.end_distance, track_len)
+        ]
         if not zone_points:
             return None
+
+        zone_points.sort(key=lambda p: self._modular_progress(p.lap_distance, corner.start_distance, track_len))
 
         # 1. Ápice real dentro da zona da curva (menor velocidade registrada)
         min_point = min(zone_points, key=lambda p: p.speed)
@@ -85,10 +102,14 @@ class LapAnalyzer:
         apex_speed = min_point.speed
         apex_gear = min_point.gear
 
-        # 2. Ponto de Frenagem: busca desde 80m antes do start_distance até o ápice
-        # (Impede que freadas para a curva seguinte após o ápice sejam atribuídas a esta curva)
-        search_start = max(0.0, corner.start_distance - self.PRE_BRAKE_MARGIN_M)
-        entry_points = [p for p in points if search_start <= p.lap_distance <= apex_distance]
+        # 2. Ponto de Frenagem: busca desde PRE_BRAKE_MARGIN_M antes do start_distance até o ápice
+        search_start = (corner.start_distance - self.PRE_BRAKE_MARGIN_M) % track_len
+        entry_points = [
+            p
+            for p in points
+            if p.lap_distance >= 0.0 and self._in_modular_window(p.lap_distance, search_start, apex_distance, track_len)
+        ]
+        entry_points.sort(key=lambda p: self._modular_progress(p.lap_distance, search_start, track_len))
 
         braking_distance = None
         braking_speed = None
@@ -103,17 +124,22 @@ class LapAnalyzer:
         throttle_pickup_dist = None
         full_throttle_dist = None
         coasting_start_ref = braking_distance if braking_distance is not None else corner.start_distance
+        coasting_start_prog = self._modular_progress(coasting_start_ref, search_start, track_len)
+        apex_prog = self._modular_progress(apex_distance, search_start, track_len)
 
         for i in range(1, len(zone_points)):
             curr = zone_points[i]
             prev = zone_points[i - 1]
             dt = curr.session_time - prev.session_time
+            if dt <= 0 or dt > 1.0:
+                continue
 
-            if curr.lap_distance >= coasting_start_ref:
+            curr_prog = self._modular_progress(curr.lap_distance, search_start, track_len)
+            if curr_prog >= coasting_start_prog:
                 if curr.brake < 0.05 and curr.throttle < 0.10:
-                    coasting_time += max(0.0, dt)
+                    coasting_time += dt
 
-            if curr.lap_distance >= apex_distance:
+            if curr_prog >= apex_prog:
                 if throttle_pickup_dist is None and curr.throttle >= 0.20:
                     throttle_pickup_dist = curr.lap_distance
                 if full_throttle_dist is None and curr.throttle >= 0.95:
@@ -155,6 +181,9 @@ class LapAnalyzer:
                 elif diff_m > 15:
                     tips.append(f"C{corner.number} freou {diff_m:.0f}m tarde")
 
+            if r_analysis and (u_analysis.apex_speed - r_analysis.apex_speed) <= -8:
+                tips.append(f"C{corner.number} ápice {u_analysis.apex_speed - r_analysis.apex_speed} km/h")
+
             if u_analysis.coasting_time > 0.35:
                 tips.append(f"C{corner.number} hesitou {u_analysis.coasting_time:.2f}s")
 
@@ -171,6 +200,7 @@ class LapAnalyzer:
         ref_points: Optional[List[TelemetryPoint]] = None,
         user_lap_time_ms: Optional[int] = None,
         ref_lap_time_ms: Optional[int] = None,
+        is_valid: bool = True,
     ) -> str:
         """Gera o relatório completo detalhado em texto."""
         circuit_name = self.circuit.name if self.circuit else f"Circuito {self.track_id}"
@@ -180,12 +210,23 @@ class LapAnalyzer:
             "=" * 65,
         ]
 
+        if not is_valid:
+            lines.append("⚠️ STATUS: VOLTA INVÁLIDA (corte de pista / limites excedidos)")
+
         if not self.circuit or not self.circuit.corners:
             lines.append(f"⚠️ Circuito ID {self.track_id} ainda não possui mapeamento de curvas.")
             return "\n".join(lines)
 
-        u_time = user_lap_time_ms if (user_lap_time_ms and user_lap_time_ms > 0) else (user_points[-1].lap_time_ms if user_points else 0)
-        r_time = ref_lap_time_ms if (ref_lap_time_ms and ref_lap_time_ms > 0) else (ref_points[-1].lap_time_ms if ref_points else None)
+        u_time = (
+            user_lap_time_ms
+            if (user_lap_time_ms and user_lap_time_ms > 0)
+            else (user_points[-1].lap_time_ms if user_points else 0)
+        )
+        r_time = (
+            ref_lap_time_ms
+            if (ref_lap_time_ms and ref_lap_time_ms > 0)
+            else (ref_points[-1].lap_time_ms if ref_points else None)
+        )
 
         if u_time > 0:
             lines.append(f"⏱️ Tempo da sua volta: {self._format_ms(u_time)}")
@@ -244,21 +285,39 @@ class LapAnalyzer:
             else:
                 lines.append(f"   🌀 Velocidade no Ápice: {u_analysis.apex_speed} km/h (Marcha: {u_analysis.apex_gear}ª).")
 
-            # 3. Diagnóstico de Marcha (ignora curvas flat-out de 8ª marcha)
-            if corner.gear_reference and corner.gear_reference < 8 and u_analysis.apex_gear != corner.gear_reference:
-                if 0 < u_analysis.apex_gear < corner.gear_reference:
+            # 3. Diagnóstico de Marcha (prioriza referência real quando houver, senão gear_reference)
+            ref_gear = r_analysis.apex_gear if (r_analysis and r_analysis.apex_gear > 0) else corner.gear_reference
+            if ref_gear and ref_gear < 8 and u_analysis.apex_gear > 0 and u_analysis.apex_gear != ref_gear:
+                if u_analysis.apex_gear < ref_gear:
                     lines.append(
-                        f"   ⚙️ MARCHA: Feita em {u_analysis.apex_gear}ª marcha. "
-                        f"Referência é {corner.gear_reference}ª marcha."
+                        f"   ⚙️ MARCHA BAIXA: Feita em {u_analysis.apex_gear}ª marcha. "
+                        f"Referência é {ref_gear}ª marcha (mais tração na saída)."
+                    )
+                else:
+                    lines.append(
+                        f"   ⚙️ MARCHA ALTA: Feita em {u_analysis.apex_gear}ª marcha. "
+                        f"Referência é {ref_gear}ª marcha (melhor rotação na saída)."
                     )
 
-            # 4. Hesitação
+            # 4. Hesitação e Retomada de Aceleração
             if u_analysis.coasting_time > 0.25:
                 lines.append(f"   ⏱️ HESITAÇÃO NA SAÍDA: {u_analysis.coasting_time:.2f}s de carro solto.")
             elif u_analysis.coasting_time <= 0.15:
                 lines.append(
                     f"   🚀 TRANSIÇÃO RÁPIDA: Transição freio -> acelerador precisa ({u_analysis.coasting_time:.2f}s)."
                 )
+
+            if (
+                r_analysis
+                and u_analysis.full_throttle_distance is not None
+                and r_analysis.full_throttle_distance is not None
+            ):
+                ft_diff = u_analysis.full_throttle_distance - r_analysis.full_throttle_distance
+                if ft_diff > 12.0:
+                    lines.append(
+                        f"   🦶 RETOMADA DE ACELERAÇÃO: Pé embaixo {ft_diff:.0f}m depois da referência "
+                        f"({u_analysis.full_throttle_distance:.0f}m vs {r_analysis.full_throttle_distance:.0f}m)."
+                    )
 
         lines.append("\n" + "=" * 65)
         return "\n".join(lines)

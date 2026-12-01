@@ -6,8 +6,8 @@ import queue
 import threading
 from datetime import datetime
 from typing import Dict, List, Optional
-from core.analyzer import LapAnalyzer, TelemetryPoint
-from core.state import TelemetryState
+from core.analyzer import LapAnalyzer, TelemetryPoint, load_telemetry_csv
+from core.state import DEFAULT_DATA_DIR, TelemetryState, find_best_recorded_lap
 
 CSV_COLUMNS = [
     "session_time",
@@ -28,8 +28,13 @@ CSV_COLUMNS = [
 class AsyncLapRecorder:
     """Consome amostras de voltas completadas via Queue sem bloquear o listener UDP."""
 
-    def __init__(self, output_dir: str = "data", state: Optional[TelemetryState] = None):
-        self.output_dir = output_dir
+    def __init__(
+        self,
+        output_dir: Optional[str] = None,
+        state: Optional[TelemetryState] = None,
+        preload_best: bool = True,
+    ):
+        self.output_dir = output_dir or DEFAULT_DATA_DIR
         self.state = state
         self.lap_queue: queue.Queue = queue.Queue()
         self.running = True
@@ -38,10 +43,34 @@ class AsyncLapRecorder:
         self.best_lap_time_ms: Optional[int] = None
         self.best_lap_track_id: Optional[int] = None
         self.recorded_laps_count: int = 0
+        self._best_lock = threading.Lock()
 
         os.makedirs(self.output_dir, exist_ok=True)
+        if preload_best and self.state:
+            ctx = self.state.get_recording_context()
+            self._load_best_for_track(ctx["track_id"])
+
         self.worker_thread = threading.Thread(target=self._process_queue, daemon=True)
         self.worker_thread.start()
+
+    def reload_best_for_track_async(self, track_id: int):
+        """Recarrega o melhor CSV da pista em thread separada sem travar a UI."""
+        threading.Thread(target=self._load_best_for_track, args=(track_id,), daemon=True).start()
+
+    def _load_best_for_track(self, track_id: int):
+        """Carrega a melhor volta válida em CSV existente para live delta e comparação pós-volta."""
+        best_ms, best_csv = find_best_recorded_lap(track_id, data_dir=self.output_dir)
+        pts = load_telemetry_csv(best_csv) if (best_ms and best_csv) else None
+        with self._best_lock:
+            self.best_lap_track_id = track_id
+            if best_ms and pts:
+                self.best_lap_time_ms = best_ms
+                self.best_lap_points = pts
+            else:
+                self.best_lap_time_ms = None
+                self.best_lap_points = None
+        if self.state:
+            self.state.set_reference_lap(track_id, best_ms if pts else None, pts)
 
     def enqueue_lap(
         self,
@@ -90,9 +119,9 @@ class AsyncLapRecorder:
         track_name: str = item["track_name"]
 
         if self.best_lap_track_id is not None and self.best_lap_track_id != track_id:
-            self.best_lap_points = None
-            self.best_lap_time_ms = None
-        self.best_lap_track_id = track_id
+            self._load_best_for_track(track_id)
+        elif self.best_lap_track_id is None:
+            self.best_lap_track_id = track_id
 
         track_slug = "".join(c if c.isalnum() else "_" for c in track_name.lower()).strip("_") or "circuito"
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -128,23 +157,27 @@ class AsyncLapRecorder:
         ]
 
         # Guarda a referência anterior ANTES de atualizar o novo PB (evita auto-comparação Delta +0.000s)
-        prev_best_points = self.best_lap_points
-        prev_best_time_ms = self.best_lap_time_ms
+        with self._best_lock:
+            prev_best_points = self.best_lap_points
+            prev_best_time_ms = self.best_lap_time_ms
 
         analyzer = LapAnalyzer(track_id=track_id)
         quick_tip = analyzer.generate_quick_tip(points, prev_best_points)
 
         if is_valid and lap_time_ms > 0:
-            if self.best_lap_time_ms is None or lap_time_ms < self.best_lap_time_ms:
-                self.best_lap_time_ms = lap_time_ms
-                self.best_lap_points = points
+            if prev_best_time_ms is None or lap_time_ms < prev_best_time_ms:
+                with self._best_lock:
+                    self.best_lap_time_ms = lap_time_ms
+                    self.best_lap_points = points
                 if self.state:
-                    self.state.best_session_lap_ms = lap_time_ms
+                    self.state.set_reference_lap(track_id, lap_time_ms, points)
                 if prev_best_time_ms is not None:
                     improvement_s = (prev_best_time_ms - lap_time_ms) / 1000.0
                     quick_tip = f"⭐ NOVO RECORDE DA SESSÃO! {self._format_ms(lap_time_ms)} (-{improvement_s:.3f}s)"
                 else:
                     quick_tip = f"⭐ NOVO RECORDE DA SESSÃO! {self._format_ms(lap_time_ms)}"
+        elif not is_valid:
+            quick_tip = f"⚠️ VOLTA INVÁLIDA | {quick_tip}"
 
         if self.state:
             self.state.set_lap_feedback(f"V{lap_number}: {quick_tip}")
@@ -154,8 +187,9 @@ class AsyncLapRecorder:
             ref_points=prev_best_points,
             user_lap_time_ms=lap_time_ms,
             ref_lap_time_ms=prev_best_time_ms,
+            is_valid=is_valid,
         )
-        report_filename = f"relatorio_volta_{lap_number:02d}_{track_slug}_{timestamp}.txt"
+        report_filename = f"relatorio_volta_{lap_number:02d}_{track_slug}_{valid_tag}_{timestamp}.txt"
         report_path = os.path.join(self.output_dir, report_filename)
         with open(report_path, "w", encoding="utf-8") as rf:
             rf.write(report_txt)
@@ -171,5 +205,7 @@ class AsyncLapRecorder:
         self.running = False
         try:
             self.lap_queue.join()
+            if self.worker_thread.is_alive():
+                self.worker_thread.join(timeout=2.0)
         except Exception:
             pass
