@@ -122,6 +122,30 @@ def _tasklist_image_names() -> set[str]:
     return {name.lower() for name in re.findall(r'^"([^"]+)"', result.stdout, re.MULTILINE)}
 
 
+def get_game_pids(image_name: str = GAME_PROCESS) -> list[int]:
+    """Retorna os PIDs ativos de um determinado executável (padrão F1_25.exe)."""
+    if os.name != "nt":
+        return []
+    try:
+        result = subprocess.run(
+            ["tasklist", "/FO", "CSV", "/NH", "/FI", f"IMAGENAME eq {image_name}"],
+            capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=5, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    pids: list[int] = []
+    target = image_name.lower()
+    for line in result.stdout.strip().splitlines():
+        match = re.match(r'^"([^"]+)","(\d+)"', line)
+        if match and match.group(1).lower() == target:
+            try:
+                pids.append(int(match.group(2)))
+            except ValueError:
+                pass
+    return pids
+
+
 def is_game_running() -> bool:
     return GAME_PROCESS.lower() in _tasklist_image_names()
 
