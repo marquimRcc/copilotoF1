@@ -2,7 +2,7 @@
 
 import os
 import threading
-from typing import Callable, Dict, Optional
+from typing import Callable, Optional
 from PIL import Image
 import pystray
 
@@ -21,18 +21,23 @@ class SystrayController:
         initial_layout: int = 1,
         initial_theme: str = "padrao",
         initial_click_through: bool = False,
+        initial_track_id: int = -1,
+        initial_audio_cue: bool = False,
+        on_toggle_audio_cue: Optional[Callable[[bool], None]] = None,
     ):
         self.icon_path = icon_path
         self.on_change_layout = on_change_layout
         self.on_change_theme = on_change_theme
         self.on_change_track = on_change_track
         self.on_toggle_click_through = on_toggle_click_through
+        self.on_toggle_audio_cue = on_toggle_audio_cue
         self.on_quit = on_quit
 
         self.active_layout = initial_layout
         self.active_theme = initial_theme
         self.click_through_locked = initial_click_through
-        self.selected_track_id = -1  # -1 = Automático
+        self.selected_track_id = initial_track_id
+        self.audio_cue_enabled = initial_audio_cue
 
         self.icon: Optional[pystray.Icon] = None
         self.thread: Optional[threading.Thread] = None
@@ -54,6 +59,31 @@ class SystrayController:
             except Exception:
                 pass
 
+    def sync_state(
+        self,
+        layout: Optional[int] = None,
+        theme: Optional[str] = None,
+        track_id: Optional[int] = None,
+        click_through: Optional[bool] = None,
+        audio_cue: Optional[bool] = None,
+    ):
+        """Sincroniza os marcadores do menu Systray com alterações feitas pela UI/atalhos."""
+        if layout is not None:
+            self.active_layout = layout
+        if theme is not None:
+            self.active_theme = theme
+        if track_id is not None:
+            self.selected_track_id = track_id
+        if click_through is not None:
+            self.click_through_locked = click_through
+        if audio_cue is not None:
+            self.audio_cue_enabled = audio_cue
+        if self.icon:
+            try:
+                self.icon.update_menu()
+            except Exception:
+                pass
+
     def _load_icon_image(self) -> Image.Image:
         candidates = [
             self.icon_path,
@@ -66,14 +96,12 @@ class SystrayController:
                     return Image.open(p)
                 except Exception:
                     pass
-        # Fallback para imagem simples se não encontrar arquivo
         return Image.new("RGBA", (64, 64), color=(225, 6, 0, 255))
 
     def _build_menu(self) -> pystray.Menu:
         from core.state import THEMES
         from packets.session import TRACK_NAMES
 
-        # Submenu de Layouts
         layout_items = [
             pystray.MenuItem(
                 "Layout 1 (Cards)",
@@ -95,7 +123,6 @@ class SystrayController:
             ),
         ]
 
-        # Submenu de Temas
         theme_items = [
             pystray.MenuItem(
                 data["label"],
@@ -106,10 +133,9 @@ class SystrayController:
             for key, data in THEMES.items()
         ]
 
-        # Submenu de Pistas
         track_items = [
             pystray.MenuItem(
-                "Automático (Detecção UDP)",
+                "Automático (Detectar UDP)",
                 lambda item: self._set_track(-1, manual=False),
                 checked=lambda item: self.selected_track_id == -1,
                 radio=True,
@@ -127,7 +153,7 @@ class SystrayController:
                 )
             )
 
-        return pystray.Menu(
+        items = [
             pystray.MenuItem("Copiloto F1 (EA SPORTS F1 25)", None, enabled=False),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("Layouts", pystray.Menu(*layout_items)),
@@ -139,9 +165,15 @@ class SystrayController:
                 self._toggle_click_through,
                 checked=lambda item: self.click_through_locked,
             ),
+            pystray.MenuItem(
+                "🔊 Alerta Sonoro de Frenagem",
+                self._toggle_audio_cue,
+                checked=lambda item: self.audio_cue_enabled,
+            ),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("Encerrar Copiloto F1", lambda: self.on_quit()),
-        )
+        ]
+        return pystray.Menu(*items)
 
     def _set_layout(self, layout_id: int):
         self.active_layout = layout_id
@@ -164,5 +196,12 @@ class SystrayController:
     def _toggle_click_through(self):
         self.click_through_locked = not self.click_through_locked
         self.on_toggle_click_through(self.click_through_locked)
+        if self.icon:
+            self.icon.update_menu()
+
+    def _toggle_audio_cue(self):
+        self.audio_cue_enabled = not self.audio_cue_enabled
+        if self.on_toggle_audio_cue:
+            self.on_toggle_audio_cue(self.audio_cue_enabled)
         if self.icon:
             self.icon.update_menu()

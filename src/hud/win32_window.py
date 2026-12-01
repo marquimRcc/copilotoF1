@@ -43,6 +43,22 @@ if IS_WINDOWS:
     _user32.SetWindowPos.restype = wintypes.BOOL
 
 
+def enable_dpi_awareness() -> bool:
+    """Ativa DPI awareness no Windows para evitar HUD borrado/cortado em telas 1440p/4K."""
+    if not IS_WINDOWS:
+        return False
+    try:
+        # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
+        if hasattr(_user32, "SetProcessDpiAwarenessContext"):
+            if _user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4)):
+                return True
+        if hasattr(_user32, "SetProcessDPIAware"):
+            return bool(_user32.SetProcessDPIAware())
+    except Exception:
+        pass
+    return False
+
+
 class Win32WindowManager:
     """Gerenciador de atributos avançados de janela para Desktop Window Manager (DWM)."""
 
