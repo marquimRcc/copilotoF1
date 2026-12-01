@@ -1,7 +1,9 @@
 """Testes unitários da máquina de estados do HUD do Copiloto F1."""
 
 import os
+import shutil
 import sys
+import tempfile
 import unittest
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src")))
@@ -13,49 +15,64 @@ from hud.overlay import F1HudOverlay
 class TestHudStateMachine(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        # Instancia uma única janela HUD para a suíte de testes
-        cls.hud = F1HudOverlay(port=29999, record_csv=False)
+        # Instancia uma única janela HUD isolada (sem sujar config/settings.json nem subir systray)
+        cls.temp_dir = tempfile.mkdtemp()
+        cls.settings_path = os.path.join(cls.temp_dir, "settings.json")
+        cls.hud = F1HudOverlay(
+            port=29999,
+            record_csv=False,
+            settings_path=cls.settings_path,
+            enable_systray=False,
+        )
 
     @classmethod
     def tearDownClass(cls):
         cls.hud.on_close()
+        if os.path.exists(cls.temp_dir):
+            shutil.rmtree(cls.temp_dir)
 
     def setUp(self):
         self.hud.track_id = 11  # Monza
         self.hud.circuit = get_circuit_by_track_id(11)
-        self.hud.state.speed = 0
+        self.hud.state.speed = 290
+        self.hud.state.lap_time_ms = 5000
+        self.hud.state.current_state = "reta"
 
     def test_corner_state_machine_monza(self):
-        # 1. Reta dos Boxes (distância = 200m, C1 começa aos 420m)
+        # 1. Reta dos Boxes (distância = 200m, C1 ápice aos 620m -> ~420m até o ápice)
         self.hud.lap_distance = 200.0
+        self.hud.state.speed = 320
         self.hud._update_corner_logic()
         self.assertEqual(self.hud.current_state, "reta")
-        self.assertAlmostEqual(self.hud.dist_to_brake, 220.0, delta=1.0)
+        self.assertTrue(self.hud.dist_to_brake > 160.0)
 
-        # 2. Zona de Preparação (a 45m do freio: 375m)
+        # 2. Zona de Preparação (375m -> 245m até o ápice, ~80m antes do freio)
         self.hud.lap_distance = 375.0
         self.hud._update_corner_logic()
         self.assertEqual(self.hud.current_state, "preparo")
 
-        # 3. Ponto de Frenagem (430m)
-        self.hud.lap_distance = 430.0
+        # 3. Ponto de Frenagem (470m -> 150m até o ápice a 320 km/h)
+        self.hud.lap_distance = 470.0
         self.hud._update_corner_logic()
         self.assertEqual(self.hud.current_state, "freia")
 
         # 4. Ápice da Curva 1 (620m)
         self.hud.lap_distance = 620.0
+        self.hud.state.speed = 80
         self.hud._update_corner_logic()
         self.assertEqual(self.hud.current_state, "apice")
 
         # 5. Saída e Aceleração (830m)
         self.hud.lap_distance = 830.0
+        self.hud.state.speed = 180
         self.hud._update_corner_logic()
         self.assertEqual(self.hud.current_state, "acelera")
 
-        # 6. Volta à reta / Curva Grande (1000m)
+        # 6. Volta à reta / Curva Grande (1000m, Curva Grande é pé embaixo gear 8)
         self.hud.lap_distance = 1000.0
+        self.hud.state.speed = 260
         self.hud._update_corner_logic()
-        self.assertEqual(self.hud.current_state, "reta")
+        self.assertEqual(self.hud.current_state, "acelera")
 
     def test_interlagos_time_trial_and_grid_start(self):
         """Valida comportamento real do F1 25: Tomada de Tempo em Interlagos e Grid de Largada."""

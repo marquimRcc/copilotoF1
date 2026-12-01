@@ -2,110 +2,93 @@
 
 Assistente e analista de telemetria open-source para a franquia de jogos **EA SPORTS F1** (F1 23, F1 24, F1 25 e compatíveis) no PC (Steam).
 
-O Copiloto F1 escuta a telemetria transmitida pelo jogo via rede local (UDP), grava as voltas com precisão e gera **diagnósticos práticos curva a curva** (ponto de frenagem em metros, velocidade de ápice, hesitação de acelerador e marcha correta).
+O Copiloto F1 escuta a telemetria transmitida pelo jogo via rede local (UDP), grava as voltas válidas/inválidas com precisão e gera **alertas cinemáticos em tempo real no HUD** + **diagnósticos práticos curva a curva** (ponto de frenagem em metros, velocidade de ápice, hesitação de acelerador, retomada plena e marcha correta).
 
 ---
 
 ## 📋 Funcionalidades
 
-* 📡 **Captura UDP de Alta Performance:** Escuta a porta padrão `20777` com zero dependências externas pesadas (apenas Python padrão `socket` e `struct`).
-* 📁 **Exportação Automática para CSV:** Detecta a conclusão de cada volta e gera arquivos estruturados em `data/` com telemetria detalhada de pedal, volante, marcha, velocidade e tempos.
-* 🧠 **Diagnóstico Prático sem Gráficos Complicados:** Análise direta do que você precisa ajustar no carro:
-  * *"Na Curva 1 de Monza, você freou 22m antes do ponto ideal e perdeu tempo na aproximação."*
-  * *"Hesitação de 0.35s para voltar a acelerar na saída da curva."*
-  * *"Você fez a curva em 2ª marcha; manter em 3ª melhora a tração."*
-* 🏁 **Base de Circuitos Mapeados:** Autódromo de Monza, Interlagos (Brasil), Spa-Francorchamps, Silverstone e Red Bull Ring pré-configurados com suas zonas reais de frenagem e contorno.
-* 🖥️ **Totalmente Cross-Platform:** Funciona de forma idêntica no **Windows** e no **Linux**.
+* 📡 **Captura UDP de Alta Performance:** Escuta a porta padrão `20777` com zero dependências externas pesadas (`socket` e `struct`), tratamento de *flashback* e detecção de conexão ativa.
+* 🖥️ **HUD Flutuante em Tempo Real (450x230):** 3 layouts, 6 temas de equipe, ícone na bandeja (*Systray*), modo *Click-Through*, suporte a High-DPI no Windows, **Live Delta (Δ)** contra seu recorde em CSV, indicador de volta inválida (`✖ INV`) e alerta sonoro opcional (`--audio`).
+* 📁 **Exportação Automática para CSV e Relatórios:** Detecta a conclusão de cada volta e gera arquivos estruturados em `data/` com comparação automática contra a melhor volta válida da pista.
+* 🧠 **Diagnóstico Prático Curva a Curva:** Análise direta do que ajustar na pilotagem (frenagem antecipada/tardia, velocidade de ápice, marcha na curva, coasting e retomada de 100% acelerador).
+* 🏁 **Base de 24 Circuitos F1 25 + Auto-Aprendizado:** Circuitos calibrados em [circuits_f125.json](config/circuits_f125.json) sem sobreposição de zonas, além de aprendizado automático persistido em `config/auto_circuits.json` para pistas não mapeadas.
+* 🚀 **Launcher Steam para Time Trial (Windows):** Módulo independente em `launcher/` que descobre o Steam/F1 25 e automatiza a entrada em **Time Trial > Brasil (Interlagos)** via hardware scancodes.
 
 ---
 
 ## ⚙️ Configuração no Jogo (EA SPORTS F1 na Steam)
 
-Para que o Copiloto F1 receba seus dados, ative a saída de telemetria nas configurações do jogo:
-
-1. Abra o jogo **F1** na Steam.
+1. Abra o jogo **F1** na Steam em modo **Janela sem Bordas (Borderless Windowed)** para que o HUD flutuante possa sobrepor o jogo.
 2. Acesse: **Opções do Jogo** ➔ **Configurações** ➔ **Configurações de Telemetria UDP**.
-3. Ajuste os seguintes parâmetros:
+3. Ajuste os parâmetros:
    * **Telemetria UDP:** `Ativado` (On)
    * **Modo de Transmissão (Broadcast):** `Desativado` (Off)
    * **Endereço IP:** `127.0.0.1`
    * **Porta UDP:** `20777`
    * **Taxa de Envio (Send Rate):** `60Hz` (ou `30Hz`)
-   * **Formato UDP:** `2024` (ou o ano correspondente da versão que estiver jogando)
+   * **Formato UDP:** `2025` (ou `2024` / ano correspondente)
 
 ---
 
 ## 🚀 Como Usar
 
 ### 1. Iniciar o HUD em Tempo Real (Recomendado)
-A janela do HUD (450x230) fica sempre no topo (Always on Top) sobre o jogo, alerta o ponto exato de frenagem com o **Layout 1 (Flag Periférica)** e salva as voltas em CSV automaticamente:
-
 * **No Windows:** Dê 2 cliques no arquivo `iniciar_hud.bat` (ou no atalho da Área de Trabalho).
-* **Ou via terminal:**
-  ```bash
-  python src/hud/overlay.py
-  ```
-* **Dica (Modo Demonstração):** Para testar o visual e a troca de cores sem abrir o jogo:
-  ```bash
-  python src/hud/overlay.py --demo
+* **Via terminal:**
+  ```powershell
+  py -3 src/main.py
+  # Opcional: com alerta sonoro no ponto de frenagem
+  py -3 src/main.py --audio
+  # Ou diretamente pelo módulo do HUD:
+  py -3 src/hud/overlay.py --demo
   ```
 
 ### 2. Criar Atalho na Área de Trabalho (Windows)
-Para abrir o HUD direto da sua Área de Trabalho com 1 clique:
-```bash
-python criar_atalho_windows.py
+```powershell
+py -3 criar_atalho_windows.py
 ```
 
-### 3. Analisar a sua Volta
-Para gerar o relatório prático em texto de uma volta:
-
-```bash
-# Análise individual de uma volta em Monza (track-id 11):
-python src/analyzer.py data/volta_01_monza__itália_valida_20261114_094000.csv --track-id 11
+### 3. Gravação Dedicada em CLI (Sem Interface Gráfica)
+```powershell
+py -3 src/main.py --mode recorder
 ```
 
-### 4. Comparar Sua Volta contra sua Melhor Volta (PB) ou Referência
-```bash
-python src/analyzer.py data/minha_volta.csv --ref-csv data/minha_melhor_volta.csv --track-id 11
+### 4. Analisar ou Comparar Voltas em CSV
+```powershell
+# Análise individual de uma volta em Interlagos (track-id 16):
+py -3 src/analyzer.py data/sua_volta.csv --track-id 16
+
+# Comparar contra sua melhor volta (PB):
+py -3 src/analyzer.py data/sua_volta.csv --ref-csv data/sua_melhor_volta.csv --track-id 16
 ```
 
-O analisador exibirá diagnósticos como:
-```text
-=================================================================
-🏎️  DIAGNÓSTICO PRÁTICO DE PILOTAGEM - AUTODROMO NAZIONALE MONZA
-=================================================================
-⏱️ Tempo da sua volta: 01:21.750
-⏱️ Tempo de referência: 01:21.430 (Delta: +0.320s)
------------------------------------------------------------------
-
-📍 Curva 1-2 (Variante del Rettifilo)
-   🛑 FRENAGEM ANTECIPADA: Você freou a 18.0 metros ANTES do ponto ideal (148m vs 130m).
-      👉 Recomendação: Confie mais no carro e atrase a freada em direção à placa de referência.
-   ✅ Velocidade no Ápice: 74 km/h (bem equilibrada).
-   ⚙️ MARCHA: Você fez em 2ª marcha. Fazer em 3ª marcha evita destracionar e melhora a tração na saída.
-
-📍 Curva 4-5 (Variante della Roggia)
-   ✅ FRENAGEM NO PONTO: Excelente! Ponto de freio alinhado com a referência.
-   ⏱️ HESITAÇÃO NA SAÍDA: 0.32s de carro 'solto' (sem freio e sem acelerador).
-      👉 Retome o acelerador mais cedo e de forma progressiva para não perder velocidade de reta.
-=================================================================
+### 5. Launcher F1 25 (Time Trial Brasil)
+Consulte [launcher/README.md](launcher/README.md) ou execute:
+```powershell
+py -3 -m launcher --launch --wait 240 --navigate --verify-udp
 ```
 
 ---
 
-## 🧪 Testes Locais e Simulação
+## 🧪 Testes Automatizados
 
-Você pode validar todo o funcionamento sem abrir o jogo através do simulador de telemetria incluso:
+Execute toda a suíte (Core, Parsers UDP, HUD, E2E e Launcher) com `pytest`:
 
-```bash
-# Executa todos os testes unitários e de integração de ponta a ponta:
-python -m unittest discover tests
+```powershell
+py -3 -m pytest -v
+```
+
+Para sanitizar ou ressincronizar os perfis de pista com telemetria FIA/FastF1:
+```powershell
+py -3 tools/sync_circuits_fastf1.py --sanitize-local
 ```
 
 ---
 
 ## 🗺️ Roadmap do Projeto
 
-* [x] **Fase 1:** Parsers de protocolo UDP F1 (Header, CarTelemetry, LapData, Session), Gravador CSV e Simulador.
-* [x] **Fase 2 (Núcleo):** Motor de cálculo de ponto de freio, ápice, hesitação e gerador de diagnóstico humano em texto.
-* [ ] **Fase 3:** HUD compacto em tempo real (janela flutuante 450x230 com alerta visual "FREIA!") e atalho para Área de Trabalho no Windows.
+* [x] **Fase 1:** Parsers de protocolo UDP F1 (`Header`, `CarTelemetry`, `LapData`, `Session`), gravador assíncrono CSV e simulador local.
+* [x] **Fase 2:** Motor de análise curva a curva, diagnóstico humano, comparação de voltas e base de 24 circuitos sem sobreposição.
+* [x] **Fase 3:** HUD compacto em tempo real (3 layouts, 6 temas, Systray, Win32 Click-Through, High-DPI, Live Delta e alerta sonoro opcional).
+* [x] **Fase 4:** Launcher Steam + automação de navegação de menus para Time Trial (`launcher/`).
