@@ -1,15 +1,13 @@
 """
-Extrator direto de pontos de frenagem e marchas da telemetria oficial FastF1 para o F1 25.
-Usa o ponto exato de pressão no freio (Brake > 0) da volta mais rápida de cada pista.
+Extrator e sanitizador de pontos de frenagem e marchas da telemetria oficial FastF1 para o F1 25.
+Garante zonas de curva não sobrepostas (start < apex < end e prev.end <= next.start).
 """
 
 import argparse
 import json
 import os
-import sys
 from typing import Dict, List, Tuple
 
-import fastf1
 
 F125_TRACK_MAP: Dict[int, Tuple[str, str, str, int]] = {
     0: ("Australia", "Melbourne", "Austrália", 5278),
@@ -18,7 +16,7 @@ F125_TRACK_MAP: Dict[int, Tuple[str, str, str, int]] = {
     4: ("Spain", "Barcelona (Catalunya)", "Espanha", 4657),
     5: ("Monaco", "Monaco", "Mônaco", 3337),
     6: ("Canada", "Montreal (Gilles Villeneuve)", "Canadá", 4361),
-    7: ("Great Britain", "Silverstone", "Grã-Bretanha", 5891),
+    7: ("British", "Silverstone", "Grã-Bretanha", 5891),
     9: ("Hungary", "Hungaroring", "Hungria", 4381),
     10: ("Belgium", "Spa-Francorchamps", "Bélgica", 7004),
     11: ("Italy", "Monza", "Itália", 5793),
@@ -39,7 +37,77 @@ F125_TRACK_MAP: Dict[int, Tuple[str, str, str, int]] = {
 }
 
 
+def sanitize_corners(corners: List[Dict], track_length: int, merge_distance_m: float = 95.0) -> List[Dict]:
+    """Agrupa complexos acoplados e elimina qualquer sobreposição garantindo start < apex < end."""
+    if not corners:
+        return []
+
+    ordered = sorted([dict(c) for c in corners], key=lambda c: float(c["apex_distance"]))
+
+    # 1. Agrupa cadeias de 2+ curvas muito próximas (< merge_distance_m entre ápices
+    #    ou cujo ponto de frenagem já começa antes/no ápice anterior)
+    merged: List[Dict] = []
+    i = 0
+    while i < len(ordered):
+        group = [ordered[i]]
+        j = i + 1
+        while j < len(ordered):
+            prev = group[-1]
+            nxt = ordered[j]
+            apex_gap = float(nxt["apex_distance"]) - float(prev["apex_distance"])
+            same_brake_zone = float(nxt["start_distance"]) <= float(prev["apex_distance"]) + 10.0
+            if apex_gap < merge_distance_m or same_brake_zone:
+                group.append(nxt)
+                j += 1
+            else:
+                break
+
+        first = group[0]
+        last = group[-1]
+        if len(group) == 1:
+            merged.append(first)
+        else:
+            first_num = str(first["number"]).split("-")[0]
+            last_num = str(last["number"]).split("-")[-1]
+            comb_num = f"{first_num}-{last_num}" if first_num != last_num else str(first["number"])
+            gears = [int(g["gear_reference"]) for g in group if g.get("gear_reference")]
+            speeds = [int(g["apex_speed_reference"]) for g in group if g.get("apex_speed_reference")]
+            item = {
+                "number": comb_num,
+                "name": first["name"],
+                "start_distance": round(min(float(g["start_distance"]) for g in group), 1),
+                "apex_distance": round(float(first["apex_distance"]), 1),
+                "end_distance": round(max(float(g["end_distance"]) for g in group), 1),
+                "gear_reference": min(gears) if gears else first.get("gear_reference"),
+            }
+            if speeds:
+                item["apex_speed_reference"] = min(speeds)
+            merged.append(item)
+        i = j
+
+    # 2. Clamping estrito de fronteiras (prev.end_distance <= curr.start_distance)
+    max_len = float(max(1000, track_length))
+    for k in range(len(merged)):
+        cur = merged[k]
+        cur["start_distance"] = max(5.0, min(float(cur["start_distance"]), float(cur["apex_distance"]) - 5.0))
+        cur["end_distance"] = min(max_len - 5.0, max(float(cur["end_distance"]), float(cur["apex_distance"]) + 10.0))
+
+    for k in range(len(merged) - 1):
+        cur = merged[k]
+        nxt = merged[k + 1]
+        if float(cur["end_distance"]) > float(nxt["start_distance"]):
+            # Divide no ponto médio seguro entre o ápice atual e o próximo ápice
+            mid = round((float(cur["apex_distance"]) + float(nxt["apex_distance"])) / 2.0, 1)
+            safe_cur_end = max(float(cur["apex_distance"]) + 5.0, min(mid, float(nxt["apex_distance"]) - 10.0))
+            cur["end_distance"] = round(safe_cur_end, 1)
+            nxt["start_distance"] = round(max(safe_cur_end, min(float(nxt["start_distance"]), float(nxt["apex_distance"]) - 5.0)), 1)
+
+    return merged
+
+
 def sync_track(year: int, track_id: int, existing_corners: List[Dict]) -> Dict:
+    import fastf1
+
     gp_query, name, country, f125_length = F125_TRACK_MAP[track_id]
     print(f"📡 [ID {track_id:02d}] Extraindo telemetria real de frenagem para {name}...")
 
@@ -58,10 +126,9 @@ def sync_track(year: int, track_id: int, existing_corners: List[Dict]) -> Dict:
         c_num = f"{int(row['Number'])}{row.get('Letter', '')}".strip()
         fia_corner_dist = float(row["Distance"])
 
-        # Janela na telemetria real [-140m antes da curva até +60m depois]
         win = car_data[
-            (car_data["Distance"] >= max(0.0, fia_corner_dist - 140.0))
-            & (car_data["Distance"] <= min(fia_max_dist, fia_corner_dist + 60.0))
+            (car_data["Distance"] >= max(0.0, fia_corner_dist - 100.0))
+            & (car_data["Distance"] <= min(fia_max_dist, fia_corner_dist + 45.0))
         ]
         if win.empty:
             continue
@@ -71,7 +138,6 @@ def sync_track(year: int, track_id: int, existing_corners: List[Dict]) -> Dict:
         min_gear = int(win.loc[min_idx, "nGear"])
         min_speed = float(win.loc[min_idx, "Speed"])
 
-        # Busca o metro EXATO em que o piloto pisou no freio antes do ápice
         pre_apex = win[win["Distance"] <= true_fia_apex]
         braking_rows = pre_apex[(pre_apex["Brake"] > 0) & (pre_apex["Throttle"] < 50)]
 
@@ -93,37 +159,19 @@ def sync_track(year: int, track_id: int, existing_corners: List[Dict]) -> Dict:
             "apex_distance": round(scaled_apex, 1),
             "end_distance": round(end_dist, 1),
             "gear_reference": gear_ref,
+            "apex_speed_reference": int(round(min_speed)),
         })
 
-    # Agrupa pernas de S / Chicanes (< 95m entre ápices) mantendo o ponto de freio da 1ª perna
-    merged: List[Dict] = []
-    i = 0
-    while i < len(raw_corners):
-        curr = raw_corners[i]
-        if i + 1 < len(raw_corners):
-            nxt = raw_corners[i + 1]
-            if (nxt["apex_distance"] - curr["apex_distance"]) < 95.0:
-                comb_num = f"{curr['number']}-{nxt['number']}"
-                comb_name = existing_names.get(comb_num, curr["name"])
-                merged.append({
-                    "number": comb_num,
-                    "name": comb_name,
-                    "start_distance": curr["start_distance"],
-                    "apex_distance": curr["apex_distance"],
-                    "end_distance": nxt["end_distance"],
-                    "gear_reference": min(curr["gear_reference"], nxt["gear_reference"]),
-                })
-                i += 2
-                continue
-        merged.append(curr)
-        i += 1
-
+    sanitized = sanitize_corners(raw_corners, f125_length)
+    for c in sanitized:
+        if c["number"] in existing_names and existing_names[c["number"]]:
+            c["name"] = existing_names[c["number"]]
     return {
         "track_id": track_id,
         "name": name,
         "country": country,
         "length": f125_length,
-        "corners": merged,
+        "corners": sanitized,
     }
 
 
@@ -132,29 +180,48 @@ def main():
     parser.add_argument("--year", type=int, default=2024)
     parser.add_argument("--track-id", type=int, default=None)
     parser.add_argument("--output", default="config/circuits_f125.json")
+    parser.add_argument(
+        "--sanitize-local",
+        action="store_true",
+        help="Sanitiza sobreposições no JSON local sem baixar dados FastF1.",
+    )
     args = parser.parse_args()
-
-    cache_dir = os.path.join(os.path.dirname(__file__), "..", ".fastf1_cache")
-    os.makedirs(cache_dir, exist_ok=True)
-    if hasattr(fastf1.Cache, "configure"):
-        fastf1.Cache.configure(cache_dir)
-    else:
-        fastf1.Cache.enable_cache(cache_dir)
 
     with open(args.output, "r", encoding="utf-8-sig") as f:
         data = json.load(f)
 
-    targets = [args.track_id] if args.track_id is not None else sorted(F125_TRACK_MAP.keys())
-    for tid in targets:
-        try:
-            old_c = data.get("circuits", {}).get(str(tid), {}).get("corners", [])
-            data["circuits"][str(tid)] = sync_track(args.year, tid, old_c)
-        except Exception as e:
-            print(f"⚠️ Mantido perfil local para ID {tid}: {e}")
+    if args.sanitize_local:
+        preserve_ids = {"11", "16"}  # Monza e Interlagos já calibrados manualmente
+        for tid_str, cdata in data.get("circuits", {}).items():
+            if tid_str in preserve_ids:
+                continue
+            cdata["corners"] = sanitize_corners(cdata.get("corners", []), int(cdata.get("length", 5000)))
+    else:
+        import fastf1
+
+        cache_dir = os.path.join(os.path.dirname(__file__), "..", ".fastf1_cache")
+        os.makedirs(cache_dir, exist_ok=True)
+        if hasattr(fastf1.Cache, "enable_cache"):
+            fastf1.Cache.enable_cache(cache_dir)
+        else:
+            fastf1.Cache.configure(cache_dir)
+
+        preserve_ids = {11, 16}
+        targets = (
+            [args.track_id]
+            if args.track_id is not None
+            else [tid for tid in sorted(F125_TRACK_MAP.keys()) if tid not in preserve_ids]
+        )
+        for tid in targets:
+            try:
+                old_c = data.get("circuits", {}).get(str(tid), {}).get("corners", [])
+                data["circuits"][str(tid)] = sync_track(args.year, tid, old_c)
+            except Exception as e:
+                print(f"⚠️ Mantido perfil local para ID {tid}: {e}")
 
     with open(args.output, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
-    print("✅ Sincronização concluída!")
+    print("✅ Sincronização/sanitização concluída!")
 
 
 if __name__ == "__main__":

@@ -1,9 +1,9 @@
 """Decodificador do pacote de telemetria do carro (PacketCarTelemetryData, ID: 6)."""
 
 import struct
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import List, Optional
-from .header import PacketHeader, HEADER_SIZE_29
+from .header import PacketHeader, resolve_header_size
 
 # Formato de cada registro de carro (60 bytes)
 # H: speed (uint16)
@@ -40,6 +40,9 @@ class CarTelemetryData:
     engine_temperature: int    # Temperatura do motor em ºC
     brakes_temperature: List[int] # [RL, RR, FL, FR] em ºC
     tyres_surface_temperature: List[int] # [RL, RR, FL, FR] em ºC
+    tyres_inner_temperature: List[int] = field(default_factory=list)
+    tyres_pressure: List[float] = field(default_factory=list)
+    surface_type: List[int] = field(default_factory=list)
 
 
 def parse_car_telemetry(data: bytes, header: PacketHeader) -> Optional[CarTelemetryData]:
@@ -49,7 +52,7 @@ def parse_car_telemetry(data: bytes, header: PacketHeader) -> Optional[CarTeleme
         return None
 
     # Offset inicial após o header
-    header_size = HEADER_SIZE_29 if len(data) >= (HEADER_SIZE_29 + 22 * CAR_TELEMETRY_ENTRY_SIZE) else 24
+    header_size = resolve_header_size(len(data), header, 22 * CAR_TELEMETRY_ENTRY_SIZE)
     offset = header_size + (player_idx * CAR_TELEMETRY_ENTRY_SIZE)
 
     if len(data) < offset + CAR_TELEMETRY_ENTRY_SIZE:
@@ -69,4 +72,7 @@ def parse_car_telemetry(data: bytes, header: PacketHeader) -> Optional[CarTeleme
         brakes_temperature=[fields[10], fields[11], fields[12], fields[13]],
         tyres_surface_temperature=[fields[14], fields[15], fields[16], fields[17]],
         engine_temperature=fields[22],
+        tyres_inner_temperature=[fields[18], fields[19], fields[20], fields[21]],
+        tyres_pressure=[round(fields[23], 2), round(fields[24], 2), round(fields[25], 2), round(fields[26], 2)],
+        surface_type=[fields[27], fields[28], fields[29], fields[30]],
     )
